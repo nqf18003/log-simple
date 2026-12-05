@@ -1,0 +1,5 @@
+﻿.venv/
+dist/
+build/
+*.spec
+log_simple_settings.json
