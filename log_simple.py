@@ -12,9 +12,12 @@ CW最小限シリーズの中継（com0com）経由でも、USB 直結でもつ�
 """
 import copy
 import datetime as dt
+import hashlib
 import json
+import math
 import os
 import queue
+import re
 import shutil
 import sys
 import tempfile
@@ -31,7 +34,7 @@ try:
 except ImportError:      # 自己テストの ADIF の部分は pyserial なしでも動く
     serial = None
 
-APP_VER = "0.1.0"
+APP_VER = "0.1.1"
 POLL_SEC = 1.0           # 無線機を読む間隔
 NO_REPLY_COUNT = 3       # 続けて返事が無ければ「返事なし」と出す
 GREEN, ORANGE, RED, GRAY = "#2e7d32", "#e65100", "#c62828", "#666666"
@@ -165,8 +168,8 @@ TEXTS = {
     "ed_title": ("QSO の編集", "Edit QSO"),
     "ed_date": ("日付 UTC (YYYYMMDD)", "Date UTC (YYYYMMDD)"),
     "ed_time": ("時刻 UTC (HHMM か HHMMSS)", "Time UTC (HHMM or HHMMSS)"),
-    "e_date": ("日付は 8 桁の数字（例 20261129）で入れてください。", "Enter the date as 8 digits (e.g. 20261129)."),
-    "e_time": ("時刻は 4 桁か 6 桁の数字（例 2105）で入れてください。", "Enter the time as 4 or 6 digits (e.g. 2105)."),
+    "e_date": ("正しい日付を 8 桁の数字（例 20261129）で入れてください。", "Enter a valid date as 8 digits (e.g. 20261129)."),
+    "e_time": ("正しい時刻を 4 桁か 6 桁の数字（例 2105）で入れてください。", "Enter a valid time as 4 or 6 digits (e.g. 2105)."),
     "menu_edit": ("編集…", "Edit..."),
     "menu_delete": ("削除…", "Delete..."),
     "menu_cut": ("切り取り", "Cut"),
@@ -189,6 +192,10 @@ TEXTS = {
                      "QSO は画面に残っています。次の登録のときにもう一度保存します。",
                      "Could not save the file (another program may be using it).\n{e}\n\n"
                      "The QSO is kept and will be saved again with the next one."),
+    "q_discard": ("保存できていない変更があります。このまま進めると消えます。\n\n保存せずに進めますか？",
+                  "Some changes have not been saved and will be lost.\n\nContinue without saving?"),
+    "m_in_use": ("このファイルは、もう 1 つのシンプルログで開いています。\n{path}",
+                 "This file is already open in another Log Simple window.\n{path}"),
     "m_open_fail": ("ファイルを開けませんでした: {e}", "Could not open the file: {e}"),
     "m_opened": ("開きました: {path}（{n} QSO）", "Opened: {path} ({n} QSOs)"),
     "m_created": ("新しいログを作りました: {path}", "Created a new log: {path}"),
@@ -261,6 +268,8 @@ def parse_adif(data):
             ln = int(parts[1])
         except ValueError:
             continue
+        if ln < 0:           # 壊れた長さ
+            continue
         raw = data[pos:pos + ln]
         end = pos + ln
         if not _rest_is_blank(data, end):
@@ -272,6 +281,8 @@ def parse_adif(data):
                     raw, end = cand, pos + len(cand)
         cur[name] = _decode(raw)
         pos = end
+    if cur.get("CALL"):      # 最後の QSO に <EOR> が無いファイル
+        records.append(cur)
     return records
 
 
@@ -335,6 +346,41 @@ def write_adif(path, records):
     raise last
 
 
+def lock_name(path):
+    p = os.path.normcase(os.path.realpath(path))
+    return "Local\\LogSimple_" + hashlib.sha1(p.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _kernel32():
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k.CreateMutexW.restype = wintypes.HANDLE
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    return ctypes, k
+
+
+def lock_file(path):
+    """同じログを 2 つの窓で開かないための印（Windows の名前付きミューテックス。落ちても Windows が片づける）。
+    → 印（使えない環境では 0）。もう使われていれば None。"""
+    try:
+        ctypes, k = _kernel32()
+        ctypes.set_last_error(0)
+        h = k.CreateMutexW(None, False, lock_name(path))
+        if h and ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
+            k.CloseHandle(h)
+            return None
+        return h or 0
+    except Exception:
+        return 0
+
+
+def unlock_file(h):
+    if h:
+        _kernel32()[1].CloseHandle(h)
+
+
 # ================================================================ 周波数・バンド・モード
 
 def band_of_mhz(mhz):
@@ -354,7 +400,7 @@ def parse_freq(text):
         v = float(s)
     except ValueError:
         return None
-    if v <= 0:
+    if not math.isfinite(v) or v <= 0:
         return None
     if band_of_mhz(v) is None and band_of_mhz(v / 1000) is not None:
         v /= 1000
@@ -525,6 +571,8 @@ class RadioWorker(threading.Thread):
         self.freq = None
         self.mode_code = None
         self.data_on = False
+        self.data_seen = False       # DATA モードの問い合わせに答えたことがある
+        self.data_miss = 0
 
     def stop(self):
         self.stop_ev.set()
@@ -643,8 +691,14 @@ class RadioWorker(threading.Thread):
         if not self.ask([0x03], [b"\x03"]):
             return None
         self.ask([0x04], [b"\x04"])
-        if not self.ask([0x1A, 0x06], [b"\x1A\x06"]):
-            self.data_on = False
+        if self.ask([0x1A, 0x06], [b"\x1A\x06"]):
+            self.data_seen = True
+        else:
+            # DATA かどうか分からない回は、モードを入れない（DATA なのに USB などに変えてしまわないように）。
+            # 一度も答えない無線機なら、あきらめて DATA でないとみなす。
+            self.data_miss += 1
+            if self.data_seen or self.data_miss < NO_REPLY_COUNT:
+                return self.freq, None
         mode = None if self.data_on else ICOM_MODES.get(self.mode_code)
         return self.freq, mode
 
@@ -701,6 +755,28 @@ def ime_block():
 
 # ================================================================ 画面
 
+def visible_geometry(g):
+    """覚えていた窓の位置。タイトルバーがどのモニターにも出ないなら、大きさだけ返す。"""
+    m = re.fullmatch(r"(\d+)x(\d+)(?:\+(-?\d+)\+(-?\d+))?", g if isinstance(g, str) else "")
+    if not m:
+        return "980x640"
+    if m[3] is None:
+        return g
+    w, x, y = int(m[1]), int(m[3]), int(m[4])
+    try:
+        import ctypes
+        from ctypes import wintypes
+        f = ctypes.WinDLL("user32").MonitorFromRect
+        f.argtypes, f.restype = [ctypes.POINTER(wintypes.RECT), wintypes.DWORD], wintypes.HANDLE
+        margin = min(60, w // 3)
+        bar = wintypes.RECT(x + margin, y + 5, x + w - margin, y + 25)
+        if not f(ctypes.byref(bar), 0):
+            return f"{m[1]}x{m[2]}"
+    except Exception:
+        pass
+    return g
+
+
 class App(tk.Tk):
     def __init__(self, settings_path=SETTINGS_PATH, test=False):
         super().__init__()
@@ -717,6 +793,8 @@ class App(tk.Tk):
         self.path = None
         self.records = []
         self.dirty = False             # 保存に失敗した記録がある
+        self.lock = ("", 0)            # 開いているログの印（lock_file）
+        self.test_answer = True        # 自己テストでの確認の答え
         self.worker = None
         self.radio_opener = None       # 自己テストでにせ無線機を入れる
         self.radio_state = {"freq": None, "mode": None}
@@ -730,7 +808,7 @@ class App(tk.Tk):
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):   # ふつうの字は Yu Gothic UI 9
             tkfont.nametofont(name).configure(family=FONT, size=9)
         self.title(self.t("app_name"))
-        self.geometry(self.settings.get("geometry") or "980x640")
+        self.geometry(visible_geometry(self.settings.get("geometry")))
         self.minsize(820, 520)
         self.build()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -944,14 +1022,21 @@ class App(tk.Tk):
             w.bind("<Return>", lambda e: (self.log_qso(), "break")[1])
             w.bind("<KP_Enter>", lambda e: (self.log_qso(), "break")[1])
             w.bind("<Escape>", lambda e: (self.clear_input(), "break")[1])
-        self.freq_entry.bind("<Key>", lambda e: self.after_idle(self.freq_typed) if e.keysym not in ("Return", "Escape", "Tab") else None)
+        self.bind_typed(self.freq_entry, self.freq_var, self.freq_typed)
+        self.bind_typed(self.band_box, self.band_var, self.band_typed)
+        self.bind_typed(self.mode_box, self.mode_var, self.mode_typed)
         self.band_box.bind("<<ComboboxSelected>>", lambda e: self.band_typed())
-        self.band_box.bind("<KeyRelease>", lambda e: self.band_typed() if e.keysym not in ("Return", "Escape", "Tab") else None)
         self.mode_box.bind("<<ComboboxSelected>>", lambda e: self.mode_typed())
-        self.mode_box.bind("<KeyRelease>", lambda e: self.mode_typed() if e.keysym not in ("Return", "Escape", "Tab") else None)
         self.call_entry.focus_set()
         self.update_title()
         self.update_dupe()
+
+    def bind_typed(self, widget, var, func):
+        """キーで中身が変わったときだけ func を呼ぶ（矢印・Shift などでは呼ばない）"""
+        def key(e):
+            before = var.get()
+            self.after_idle(lambda: func() if var.get() != before else None)
+        widget.bind("<Key>", key)
 
     def build_menu(self):
         m = tk.Menu(self)
@@ -1007,7 +1092,7 @@ class App(tk.Tk):
 
     def confirm(self, key, **kw):
         if self.test:
-            return True
+            return self.test_answer
         return messagebox.askyesno(self.t("app_name"), self.t(key, **kw), parent=self)
 
     # ---------------- ファイル
@@ -1042,23 +1127,62 @@ class App(tk.Tk):
             return False
         return self.create_file(p)
 
+    def leave_ok(self):
+        """今のログを離れてよいか。保存できていない変更があれば、もう一度保存し、だめなら確かめる。"""
+        if not (self.dirty and self.path) or self.save():
+            return True
+        return self.confirm("q_discard")
+
+    def get_lock(self, p):
+        """→ (名前, 印)。別の窓が開いていれば知らせて None"""
+        name = lock_name(p)
+        if name == self.lock[0]:
+            return self.lock
+        h = lock_file(p)
+        if h is None:
+            self.alert("m_in_use", path=p)
+            return None
+        return name, h
+
+    def drop_lock(self, lock):
+        if lock is not self.lock:
+            unlock_file(lock[1])
+
+    def keep_lock(self, lock):
+        old, self.lock = self.lock, lock
+        self.drop_lock(old)
+
     def create_file(self, p):
+        if not self.leave_ok():
+            return False
+        lock = self.get_lock(p)
+        if lock is None:
+            return False
         try:
             write_adif(p, [])
         except Exception as e:
+            self.drop_lock(lock)
             self.alert("m_open_fail", e=e)
             return False
+        self.keep_lock(lock)
         self.set_file(p, [])
         self.say("m_created", path=p)
         return True
 
     def open_file(self, p):
+        if not self.leave_ok():
+            return False
+        lock = self.get_lock(p)
+        if lock is None:
+            return False
         try:
             recs = read_adif(p)
             shutil.copy2(p, p + ".bak")       # 開いたときの予備のコピー
         except Exception as e:
+            self.drop_lock(lock)
             self.alert("m_open_fail", e=e)
             return False
+        self.keep_lock(lock)
         self.set_file(p, recs)
         self.say("m_opened", path=p, n=len(recs))
         return True
@@ -1158,7 +1282,11 @@ class App(tk.Tk):
     def apply_edit(self, i, vals):
         """EditDialog から。vals = {date,time,call,rsts,rstr,band,mode,freq,comment}（確かめ済み）"""
         r = self.records[i]
-        mode, sub = ui_to_adif(vals["mode"])
+        ui = vals["mode"].strip().upper()
+        if ui not in UI_TO_ADIF and ui == adif_to_ui(r.get("MODE"), r.get("SUBMODE")):
+            mode, sub = r.get("MODE", ""), r.get("SUBMODE", "")      # 変えていなければ元のまま（PSK・PSK31 など）
+        else:
+            mode, sub = ui_to_adif(ui)
         new = {"QSO_DATE": vals["date"], "TIME_ON": vals["time"], "CALL": vals["call"], "BAND": vals["band"],
                "FREQ": vals["freq"], "MODE": mode, "SUBMODE": sub, "RST_SENT": vals["rsts"],
                "RST_RCVD": vals["rstr"], "COMMENT": vals["comment"]}
@@ -1211,11 +1339,13 @@ class App(tk.Tk):
         self.update_dupe()
 
     def band_typed(self):
-        self.manual.add("band")
         hz = parse_freq(self.freq_var.get())
-        if hz and band_of_mhz(hz / 1e6) != self.band_var.get():
+        if hz and band_of_mhz(hz / 1e6) == self.band_var.get().strip().lower():
+            if "freq" not in self.manual:   # 無線機と同じバンドを選び直しただけなら、無線機に合わせ続ける
+                self.manual.discard("band")
+        else:
             self.freq_var.set("")           # バンドと周波数が食い違わないように
-            self.manual.add("freq")
+            self.manual.update({"band", "freq"})
         self.update_dupe()
 
     def mode_typed(self):
@@ -1397,6 +1527,8 @@ class App(tk.Tk):
 
     def radio_msg(self, msg):
         kind, port = msg[0], msg[1]
+        if kind != "data":      # 読めていない間は、前に読んだ古い値を入れない
+            self.radio_state = {"freq": None, "mode": None}
         if kind == "opening":
             self.show_status("st_opening", {"port": port}, GRAY)
         elif kind == "open_fail":
@@ -1443,8 +1575,8 @@ class App(tk.Tk):
 
     # ---------------- 閉じる
     def on_close(self):
-        if self.dirty and self.path:
-            self.save()
+        if not self.leave_ok():
+            return
         try:
             self.settings["geometry"] = self.geometry()
         except tk.TclError:
@@ -1454,6 +1586,7 @@ class App(tk.Tk):
         self.after_cancel(self.pump_job)
         if self.clock_job:
             self.after_cancel(self.clock_job)
+        self.keep_lock(("", 0))
         self.destroy()
 
 
@@ -1674,10 +1807,19 @@ class EditDialog(Dialog):
 
     def on_ok(self):
         v = {k: x.get().strip() for k, x in self.vars.items()}
-        if not (len(v["date"]) == 8 and v["date"].isdigit()):
+        d, tm = v["date"], v["time"]
+        try:
+            if not re.fullmatch(r"[0-9]{8}", d):
+                raise ValueError
+            dt.date(int(d[:4]), int(d[4:6]), int(d[6:]))
+        except ValueError:
             self.err("e_date")
             return
-        if not (len(v["time"]) in (4, 6) and v["time"].isdigit()):
+        try:
+            if not re.fullmatch(r"[0-9]{4}([0-9]{2})?", tm):
+                raise ValueError
+            dt.time(int(tm[:2]), int(tm[2:4]), int(tm[4:] or 0))
+        except ValueError:
             self.err("e_time")
             return
         v["call"] = norm_call(v["call"])
@@ -1686,7 +1828,7 @@ class EditDialog(Dialog):
             return
         hz = parse_freq(v["freq"])
         if hz is None:
-            self.err("m_need_band")
+            self.err("m_bad_freq", f=v["freq"])
             return
         v["freq"] = fmt_mhz(hz) if hz else ""
         v["band"] = v["band"].lower() or (band_of_mhz(hz / 1e6) if hz else "") or ""
@@ -1696,6 +1838,9 @@ class EditDialog(Dialog):
         bad = band_freq_error(v["band"], hz)
         if bad:
             self.err(bad[0], **bad[1])
+            return
+        if not v["mode"]:
+            self.err("m_need_mode")
             return
         v["comment"] = " ".join(ascii_only(v["comment"]).split())
         self.destroy()
@@ -1815,12 +1960,16 @@ def selftest():
     hdr = b"some header <ADIF_VER:5>3.1.4 <EOH>\n<call:5>JR1XX<band:3>20m<eor>"
     check(parse_adif(hdr) == [{"CALL": "JR1XX", "BAND": "20m"}], "ヘッダーと小文字のタグ")
 
+    check(len(parse_adif(b"<CALL:5>JR1XX<EOR><CALL:5>JR1YY<BAND:3>20m")) == 2, "最後の QSO に <EOR> が無くても読む")
+    check(parse_adif(b"<CALL:5>JR1XX<RST_SENT:-9>599<EOR>") == [{"CALL": "JR1XX"}], "長さが負の数でも止まらない")
+
     # ---- 周波数・モード
     check(parse_freq("7.0235") == 7023500, "7.0235 MHz")
     check(parse_freq("7023.5") == 7023500, "7023.5 kHz")
     check(parse_freq("1296.1") == 1296100000, "1296.1 MHz（kHz と読まない）")
     check(parse_freq("144100") == 144100000, "144100 kHz")
     check(parse_freq("") == 0 and parse_freq("abc") is None, "空と読めない文字")
+    check(parse_freq("nan") is None and parse_freq("inf") is None, "nan・inf は読めない文字にする")
     check(fmt_mhz(7023500) == "7.0235" and fmt_mhz(7000000) == "7.000" and fmt_mhz(144050000) == "144.050", "FREQ の書き方")
     check(ui_to_adif("USB") == ("SSB", "USB") and adif_to_ui("SSB", "USB") == "USB" and adif_to_ui("CW", "") == "CW", "モードの直し方")
     check(base_call("JA1ABC/P") == "JA1ABC" and base_call("KH6/JA1ABC") == "JA1ABC", "コールサインの元")
@@ -1908,6 +2057,21 @@ def selftest():
             break
     check(gd is not None, "IC-9700 が DATA モードならモードは自動で入れない")
     w.stop()
+
+    def civ_worker(answer):
+        x = RadioWorker("IC-9700", RADIOS["IC-9700"], lambda m: None)
+        x.ser = FakeSerial(answer)
+        return x
+    lost = [False]
+    w = civ_worker(lambda d: b"" if lost[0] and d[4:-1] == b"\x1A\x06" else fi(d))
+    first = w.query()
+    lost[0] = True
+    miss = w.query()
+    check(first == miss == (144050000, None), f"DATA モードの返事が欠けても、モードを変えない {first} {miss}")
+    fi.data = 0x00
+    w = civ_worker(lambda d: b"" if d[4:-1] == b"\x1A\x06" else fi(d))
+    got = [w.query()[1] for _ in range(NO_REPLY_COUNT)]
+    check(got[0] is None and got[-1] == "USB", f"DATA モードの問い合わせに答えない無線機でも、モードは読める {got}")
 
     # ---- 画面
     tmp = tempfile.mkdtemp(prefix="logsimple_test_")
@@ -2042,6 +2206,30 @@ def selftest():
         check(app.comment_var.get() == "TNX POTA JP-1000", "COMMENT に貼ると選んだ文字を置きかえ、日本語・タブを取り除く: " + repr(app.comment_var.get()))
         app.clear_input()
 
+        # 無線機に合わせ続ける・古い値に戻さない
+        def key(w, keysym):
+            w.focus_force()
+            app.update()
+            w.event_generate("<Key>", keysym=keysym)
+            app.update()
+        app.radio_msg(("data", "COM99", 7023500, "CW"))
+        for w in (app.freq_entry, app.band_box, app.mode_box):
+            key(w, "Left")
+        check(not app.manual, f"矢印キーだけなら無線機に合わせ続ける {app.manual}")
+        key(app.freq_entry, "1")
+        check({"freq", "band"} <= app.manual, "周波数を打つと手入力になる")
+        app.clear_input()
+        app.radio_msg(("data", "COM99", 7023500, "CW"))
+        app.band_typed()
+        app.radio_msg(("data", "COM99", 14060000, "CW"))
+        check(app.band_var.get() == "20m" and app.freq_var.get() == "14.060", "同じバンドを選び直しても、バンドは無線機に合わせる")
+        app.radio_msg(("noreply", "COM99"))
+        app.freq_var.set("21.010")
+        app.freq_typed()
+        app.clear_input()
+        check(app.freq_var.get() == "21.010" and app.band_var.get() == "15m", "応答なしの間は、古い周波数に戻さない")
+        app.radio_msg(("data", "COM99", 7023500, "CW"))      # 次のテストのために戻す
+
         # 直す・削除
         # QSO を直す画面でも、バンドと周波数が合わなければ直さない
         d = EditDialog(app, 1)
@@ -2062,6 +2250,22 @@ def selftest():
               and all((str(bt["state"]) == "disabled") == (not x.strip()) for bt, x in zip(d.tpl_buttons, tpls)),
               f"直す画面の定型文ボタンで COMMENT に足す {d.vars['comment'].get()!r}")
         d.destroy()
+        for k, v, want in (("date", "20261399", "e_date"), ("date", "２０２６１１２９", "e_date"), ("time", "9999", "e_time"),
+                           ("mode", "", "m_need_mode"), ("freq", "abc", "m_bad_freq")):
+            app.last_alert = None
+            d = EditDialog(app, 1)
+            d.vars[k].set(v)
+            d.on_ok()
+            check(app.last_alert == want and d.winfo_exists(), f"直す画面で {k}={v!r} は止める")
+            d.destroy()
+        app.records.append({"QSO_DATE": "20200101", "TIME_ON": "0000", "CALL": "JR1YY", "BAND": "20m", "MODE": "PSK", "SUBMODE": "PSK31"})
+        app.refresh_tree()
+        d = EditDialog(app, len(app.records) - 1)
+        d.vars["rstr"].set("579")
+        d.on_ok()
+        r = app.records.pop()
+        app.refresh_tree()
+        check((r["MODE"], r["SUBMODE"], r["RST_RCVD"]) == ("PSK", "PSK31", "579"), "モードを変えなければ MODE・SUBMODE は元のまま")
         app.tree.selection_set("1")
         # 日付は今日（UTC）にする（下の「重複を登録すると dupe」が同じ日の記録を前提にしているため）
         today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
@@ -2139,6 +2343,39 @@ def selftest():
         check(app.worker is None and app.status_key[0] == "st_noport", "COM ポートが空欄なら「未設定」")
         d = EditDialog(app, 0)
         d.destroy()
+
+        # 同じログを 2 つの窓で開かない
+        app2 = App(settings_path=os.path.join(tmp, "s2.json"), test=True)
+        app2.last_alert = None
+        check(not app2.open_file(p) and app2.last_alert == "m_in_use" and app2.path is None, "ほかの窓で開いているログは開かない")
+        check(app.open_file(p), "自分が開いているログは開き直せる")
+        # 保存に失敗したまま閉じる・別のファイルを開くときは確かめる
+        q2 = os.path.join(tmp, "other.adi")
+        write_adif(q2, [])
+        n0 = len(app.records)
+        real = globals()["write_adif"]
+
+        def fail(*a):
+            raise PermissionError("test")
+        globals()["write_adif"] = fail
+        try:
+            app.call_var.set("JH1AAA")
+            app.band_var.set("40m")
+            app.band_typed()
+            app.log_qso()
+            app.test_answer = False
+            check(not app.open_file(q2) and app.path == p and app.dirty, "保存できていなければ、別のファイルを開く前に確かめる")
+            app.on_close()
+            check(app.winfo_exists() and len(app.records) == n0 + 1, "保存できていなければ、閉じる前に確かめる")
+        finally:
+            globals()["write_adif"] = real
+            app.test_answer = True
+        check(app.open_file(q2) and len(read_adif(p)) == n0 + 1, "保存できるようになったら、別のファイルを開く前に保存する")
+        check(app2.open_file(p), "閉じたログは、ほかの窓で開ける")
+        app2.on_close()
+        # 窓の位置
+        check(visible_geometry("980x640+30000+300") == "980x640" and visible_geometry("980x640+0+0") == "980x640+0+0"
+              and visible_geometry(None) == visible_geometry("x") == "980x640", "画面の外の位置は使わない")
         app.on_close()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

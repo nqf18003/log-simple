@@ -31,6 +31,7 @@ A simple logging program for home (fixed) stations, for Windows. Logs are saved 
 - A QSO is not logged if the band and frequency do not match, or if the frequency is outside the amateur bands (to avoid errors in TQSL).
 
 ### Notes
+- The same log file cannot be opened in two Log Simple windows at once (to avoid losing QSOs).
 - **If you edit the date, time, band or mode of a QSO after uploading it to LoTW and upload it again, LoTW counts it as a new QSO.** Edit before uploading.
 - **Satellite QSOs**: PROP_MODE and SAT_NAME cannot be entered. Write the satellite name in the comment and add these fields by hand before sending to LoTW.
 
