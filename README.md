@@ -89,3 +89,4 @@ python -m venv .venv
 - 八重洲無線（YAESU）・アイコム（ICOM）とは関係のない、個人が作った非公式のソフトです。
 - 使用は自己責任でお願いします。大切なログは別の場所にもバックアップしてください。
 - ライセンス: MIT（[LICENSE](LICENSE)）
+- exe に入っている部品（Python・pyserial など）の著作権表示とライセンスは [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) にあります。

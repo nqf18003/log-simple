@@ -89,3 +89,4 @@ python -m venv .venv
 - This is an unofficial program made by an individual. It is not affiliated with YAESU or ICOM.
 - Use at your own risk. Keep a backup of important logs elsewhere.
 - License: MIT ([LICENSE](LICENSE))
+- Copyright notices and licenses of the components included in the exe (Python, pyserial, etc.) are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
